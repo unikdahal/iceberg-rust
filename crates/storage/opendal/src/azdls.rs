@@ -120,7 +120,7 @@ impl Debug for AzdlsAccountSasTokens {
 /// `?` the Azure portal and SDKs include. `None` when nothing is left.
 fn normalize_sas_token(token: &str) -> Option<String> {
     let token = token.trim();
-    let token = token.strip_prefix('?').unwrap_or(token);
+    let token = token.strip_prefix('?').unwrap_or(token).trim();
     (!token.is_empty()).then(|| token.to_string())
 }
 
@@ -629,6 +629,7 @@ mod tests {
             ),
             ("adls.sas-token.empty".to_string(), String::new()),
             ("adls.sas-token.question".to_string(), "?".to_string()),
+            ("adls.sas-token.spaced".to_string(), " ? ".to_string()),
             ("adls.sas-token.".to_string(), "no-account".to_string()),
             (super::ADLS_SAS_TOKEN.to_string(), "generic".to_string()),
             (super::ADLS_ACCOUNT_KEY.to_string(), "key".to_string()),
