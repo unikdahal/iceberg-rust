@@ -3,7 +3,7 @@ pub use iceberg_storage_opendal::AwsCredential
 pub use iceberg_storage_opendal::ProvideCredential
 pub enum iceberg_storage_opendal::OpenDalStorage
 pub iceberg_storage_opendal::OpenDalStorage::Azdls
-pub iceberg_storage_opendal::OpenDalStorage::Azdls::account_sas_tokens: alloc::sync::Arc<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>>
+pub iceberg_storage_opendal::OpenDalStorage::Azdls::account_sas_tokens: iceberg_storage_opendal::AzdlsAccountSasTokens
 pub iceberg_storage_opendal::OpenDalStorage::Azdls::client_config: iceberg_storage_opendal::OpenDalClientConfig
 pub iceberg_storage_opendal::OpenDalStorage::Azdls::config: alloc::sync::Arc<opendal_service_azdls::config::AzdlsConfig>
 pub iceberg_storage_opendal::OpenDalStorage::Gcs
@@ -63,6 +63,21 @@ impl serde_core::ser::Serialize for iceberg_storage_opendal::OpenDalStorageFacto
 pub fn iceberg_storage_opendal::OpenDalStorageFactory::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg_storage_opendal::OpenDalStorageFactory
 pub fn iceberg_storage_opendal::OpenDalStorageFactory::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct iceberg_storage_opendal::AzdlsAccountSasTokens(_)
+impl core::clone::Clone for iceberg_storage_opendal::AzdlsAccountSasTokens
+pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::clone(&self) -> iceberg_storage_opendal::AzdlsAccountSasTokens
+impl core::cmp::Eq for iceberg_storage_opendal::AzdlsAccountSasTokens
+impl core::cmp::PartialEq for iceberg_storage_opendal::AzdlsAccountSasTokens
+pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::eq(&self, other: &iceberg_storage_opendal::AzdlsAccountSasTokens) -> bool
+impl core::default::Default for iceberg_storage_opendal::AzdlsAccountSasTokens
+pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::default() -> iceberg_storage_opendal::AzdlsAccountSasTokens
+impl core::fmt::Debug for iceberg_storage_opendal::AzdlsAccountSasTokens
+pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for iceberg_storage_opendal::AzdlsAccountSasTokens
+impl serde_core::ser::Serialize for iceberg_storage_opendal::AzdlsAccountSasTokens
+pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for iceberg_storage_opendal::AzdlsAccountSasTokens
+pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct iceberg_storage_opendal::CustomAwsCredentialLoader(_)
 impl iceberg_storage_opendal::CustomAwsCredentialLoader
 pub fn iceberg_storage_opendal::CustomAwsCredentialLoader::new(provider: impl reqsign_core::api::ProvideCredential<Credential = reqsign_aws_core::credential::Credential> + 'static) -> Self

@@ -50,6 +50,7 @@ cfg_if! {
     if #[cfg(feature = "opendal-azdls")] {
         mod azdls;
         use azdls::*;
+        pub use azdls::AzdlsAccountSasTokens;
         use opendal::services::AzdlsConfig;
     }
 }
@@ -244,7 +245,7 @@ impl StorageFactory for OpenDalStorageFactory {
             #[cfg(feature = "opendal-azdls")]
             OpenDalStorageFactory::Azdls => Ok(Arc::new(OpenDalStorage::Azdls {
                 config: azdls_config_parse(config.props().clone())?.into(),
-                account_sas_tokens: azdls_account_sas_tokens_parse(config.props()).into(),
+                account_sas_tokens: azdls_account_sas_tokens_parse(config.props()),
                 client_config,
             })),
             #[cfg(feature = "opendal-hf")]
@@ -340,10 +341,9 @@ pub enum OpenDalStorage {
     Azdls {
         /// Azure DLS configuration.
         config: Arc<AzdlsConfig>,
-        /// SAS tokens from `adls.sas-token.<account>` properties, keyed by lowercased account
-        /// host or name.
+        /// SAS tokens from `adls.sas-token.<account>` properties.
         #[serde(default)]
-        account_sas_tokens: Arc<HashMap<String, String>>,
+        account_sas_tokens: AzdlsAccountSasTokens,
         /// Backend-independent client settings.
         #[serde(default)]
         client_config: OpenDalClientConfig,
@@ -1177,7 +1177,7 @@ mod tests {
                 endpoint: Some("https://myaccount.dfs.core.windows.net".to_string()),
                 ..Default::default()
             }),
-            account_sas_tokens: Arc::default(),
+            account_sas_tokens: AzdlsAccountSasTokens::default(),
             client_config: OpenDalClientConfig::default(),
         };
 
