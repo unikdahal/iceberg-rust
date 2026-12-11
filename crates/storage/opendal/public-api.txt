@@ -69,6 +69,8 @@ pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::clone(&self) -> iceberg_s
 impl core::cmp::Eq for iceberg_storage_opendal::AzdlsAccountSasTokens
 impl core::cmp::PartialEq for iceberg_storage_opendal::AzdlsAccountSasTokens
 pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::eq(&self, other: &iceberg_storage_opendal::AzdlsAccountSasTokens) -> bool
+impl core::convert::From<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>> for iceberg_storage_opendal::AzdlsAccountSasTokens
+pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::from(tokens: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> Self
 impl core::default::Default for iceberg_storage_opendal::AzdlsAccountSasTokens
 pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::default() -> iceberg_storage_opendal::AzdlsAccountSasTokens
 impl core::fmt::Debug for iceberg_storage_opendal::AzdlsAccountSasTokens
@@ -77,7 +79,7 @@ impl core::marker::StructuralPartialEq for iceberg_storage_opendal::AzdlsAccount
 impl serde_core::ser::Serialize for iceberg_storage_opendal::AzdlsAccountSasTokens
 pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg_storage_opendal::AzdlsAccountSasTokens
-pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub fn iceberg_storage_opendal::AzdlsAccountSasTokens::deserialize<D: serde_core::de::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 pub struct iceberg_storage_opendal::CustomAwsCredentialLoader(_)
 impl iceberg_storage_opendal::CustomAwsCredentialLoader
 pub fn iceberg_storage_opendal::CustomAwsCredentialLoader::new(provider: impl reqsign_core::api::ProvideCredential<Credential = reqsign_aws_core::credential::Credential> + 'static) -> Self

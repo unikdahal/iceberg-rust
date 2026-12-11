@@ -93,10 +93,37 @@ pub(crate) const ADLS_SAS_TOKEN_PREFIX: &str = "adls.sas-token.";
 /// SAS tokens from `adls.sas-token.<account>` properties, keyed by the lowercased account host
 /// (`<account>.dfs.core.windows.net`) or bare account name that follows the prefix.
 ///
-/// `Debug` prints the accounts only, never the tokens.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Built from a map of account to token, which it normalizes as `adls.sas-token.<account>`
+/// properties are: lowercased accounts, tokens without surrounding whitespace or a leading `?`,
+/// and no blank account or token. `Debug` prints the accounts only, never the tokens.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct AzdlsAccountSasTokens(Arc<HashMap<String, String>>);
+
+impl From<HashMap<String, String>> for AzdlsAccountSasTokens {
+    fn from(tokens: HashMap<String, String>) -> Self {
+        let mut entries: Vec<(String, String)> = tokens.into_iter().collect();
+        // Accounts that differ only in case collide once lowercased: the last in order wins.
+        entries.sort();
+        Self(Arc::new(
+            entries
+                .into_iter()
+                .filter(|(account, _)| !account.is_empty())
+                .filter_map(|(account, token)| {
+                    Some((account.to_ascii_lowercase(), normalize_sas_token(&token)?))
+                })
+                .collect(),
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for AzdlsAccountSasTokens {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        HashMap::<String, String>::deserialize(deserializer).map(Self::from)
+    }
+}
 
 impl AzdlsAccountSasTokens {
     fn get(&self, account: &str) -> Option<&str> {
@@ -128,25 +155,20 @@ fn normalize_sas_token(token: &str) -> Option<String> {
 pub(crate) fn azdls_account_sas_tokens_parse(
     properties: &HashMap<String, String>,
 ) -> AzdlsAccountSasTokens {
-    let mut entries: Vec<(&String, &String)> = properties.iter().collect();
-    // Keys that differ only in case collide once lowercased: the last in key order wins.
-    entries.sort();
-    AzdlsAccountSasTokens(Arc::new(
-        entries
-            .into_iter()
-            .filter_map(|(key, value)| {
-                let account = key.strip_prefix(ADLS_SAS_TOKEN_PREFIX)?;
-                if account.is_empty() {
-                    return None;
-                }
-                Some((account.to_ascii_lowercase(), normalize_sas_token(value)?))
-            })
-            .collect(),
-    ))
+    properties
+        .iter()
+        .filter_map(|(key, value)| {
+            let account = key.strip_prefix(ADLS_SAS_TOKEN_PREFIX)?;
+            Some((account.to_string(), value.clone()))
+        })
+        .collect::<HashMap<_, _>>()
+        .into()
 }
 
 /// The configuration for `path`: when `account_sas_tokens` holds a token for the path's
-/// account, that token alone for that account, as iceberg-java's `ADLSFileIO` authenticates.
+/// account, that token alone for that account, as iceberg-java's `ADLSFileIO` authenticates. A
+/// configured endpoint that names another storage account is dropped, so the token is sent to
+/// the path's account only.
 fn azdls_effective_config<'a>(
     config: &'a AzdlsConfig,
     path: &AzureStoragePath,
@@ -161,9 +183,29 @@ fn azdls_effective_config<'a>(
             client_secret: None,
             tenant_id: None,
             authority_host: None,
+            endpoint: config
+                .endpoint
+                .clone()
+                .filter(|endpoint| !names_other_storage_account(endpoint, &path.account_name)),
             ..config.clone()
         }),
         None => Cow::Borrowed(config),
+    }
+}
+
+/// True when `endpoint`'s host is a storage account host (`<account>.<dfs|blob>.<suffix>`) of an
+/// account other than `account`. A host of another shape, such as a proxy, names no account.
+fn names_other_storage_account(endpoint: &str, account: &str) -> bool {
+    let Some(host) = Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+    else {
+        return false;
+    };
+    let mut labels = host.split('.');
+    match (labels.next(), labels.next(), labels.next()) {
+        (Some(endpoint_account), Some("dfs" | "blob"), Some(_)) => endpoint_account != account,
+        _ => false,
     }
 }
 
@@ -754,6 +796,44 @@ mod tests {
         assert!(azdls_create_operator(path, &config, &AzdlsAccountSasTokens::default()).is_err());
         let tokens = sas_tokens(&[("acctb.dfs.core.windows.net", "sv=1&sig=x")]);
         assert!(azdls_create_operator(path, &config, &tokens).is_ok());
+    }
+
+    #[test]
+    fn test_azdls_account_sas_tokens_deserialize_normalizes() {
+        let tokens: AzdlsAccountSasTokens =
+            serde_json::from_str(r#"{"MyAcct": " ?sv=1&sig=x ", "blank": "?", "": "no-account"}"#)
+                .unwrap();
+        assert_eq!(tokens, sas_tokens(&[("myacct", "sv=1&sig=x")]));
+    }
+
+    #[test]
+    fn test_azdls_effective_config_drops_another_accounts_endpoint() {
+        let tokens = sas_tokens(&[("acctb", "sv=1&sig=x")]);
+        let path = "abfss://fs@acctb.dfs.core.windows.net/f.parquet"
+            .parse::<AzureStoragePath>()
+            .unwrap();
+        let effective_endpoint = |endpoint: &str| {
+            let config = AzdlsConfig {
+                endpoint: Some(endpoint.to_string()),
+                ..Default::default()
+            };
+            azdls_effective_config(&config, &path, &tokens)
+                .endpoint
+                .clone()
+        };
+
+        assert_eq!(
+            effective_endpoint("https://accta.dfs.core.windows.net"),
+            None
+        );
+        assert_eq!(
+            effective_endpoint("https://AcctB.dfs.core.windows.net"),
+            Some("https://AcctB.dfs.core.windows.net".to_string())
+        );
+        assert_eq!(
+            effective_endpoint("https://proxy.example.com:8443"),
+            Some("https://proxy.example.com:8443".to_string())
+        );
     }
 
     #[test]
