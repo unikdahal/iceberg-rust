@@ -15,9 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt::Display;
+use std::fmt::{Debug, Display};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use iceberg::io::{
     ADLS_ACCOUNT_KEY, ADLS_ACCOUNT_NAME, ADLS_AUTHORITY_HOST, ADLS_CLIENT_ID, ADLS_CLIENT_SECRET,
@@ -62,7 +64,7 @@ pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Res
     }
 
     if let Some(sas_token) = properties.remove(ADLS_SAS_TOKEN) {
-        config.sas_token = Some(sas_token);
+        config.sas_token = normalize_sas_token(&sas_token);
     }
 
     if let Some(tenant_id) = properties.remove(ADLS_TENANT_ID) {
@@ -84,18 +86,146 @@ pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Res
     Ok(config)
 }
 
+/// Prefix of the per-account SAS token properties, `adls.sas-token.<account host>`, that
+/// iceberg-java's `ADLSFileIO` reads and REST catalogs vend.
+pub(crate) const ADLS_SAS_TOKEN_PREFIX: &str = "adls.sas-token.";
+
+/// SAS tokens from `adls.sas-token.<account>` properties, keyed by the lowercased account host
+/// (`<account>.dfs.core.windows.net`) or bare account name that follows the prefix.
+///
+/// Built from a map of account to token, which it normalizes as `adls.sas-token.<account>`
+/// properties are: lowercased accounts, tokens without surrounding whitespace or a leading `?`,
+/// and no blank account or token. `Debug` prints the accounts only, never the tokens.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct AzdlsAccountSasTokens(Arc<HashMap<String, String>>);
+
+impl From<HashMap<String, String>> for AzdlsAccountSasTokens {
+    fn from(tokens: HashMap<String, String>) -> Self {
+        let mut entries: Vec<(String, String)> = tokens.into_iter().collect();
+        // Accounts that differ only in case collide once lowercased: the last in order wins.
+        entries.sort();
+        Self(Arc::new(
+            entries
+                .into_iter()
+                .filter(|(account, _)| !account.is_empty())
+                .filter_map(|(account, token)| {
+                    Some((account.to_ascii_lowercase(), normalize_sas_token(&token)?))
+                })
+                .collect(),
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for AzdlsAccountSasTokens {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        HashMap::<String, String>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl AzdlsAccountSasTokens {
+    fn get(&self, account: &str) -> Option<&str> {
+        self.0.get(account).map(String::as_str)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Debug for AzdlsAccountSasTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut accounts: Vec<&String> = self.0.keys().collect();
+        accounts.sort();
+        f.debug_set().entries(accounts).finish()
+    }
+}
+
+/// A SAS token as the request signer appends it: without surrounding whitespace or the leading
+/// `?` the Azure portal and SDKs include. `None` when nothing is left.
+fn normalize_sas_token(token: &str) -> Option<String> {
+    let token = token.trim();
+    let token = token.strip_prefix('?').unwrap_or(token).trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// Collects the `adls.sas-token.<account>` properties.
+pub(crate) fn azdls_account_sas_tokens_parse(
+    properties: &HashMap<String, String>,
+) -> AzdlsAccountSasTokens {
+    properties
+        .iter()
+        .filter_map(|(key, value)| {
+            let account = key.strip_prefix(ADLS_SAS_TOKEN_PREFIX)?;
+            Some((account.to_string(), value.clone()))
+        })
+        .collect::<HashMap<_, _>>()
+        .into()
+}
+
+/// The configuration for `path`: when `account_sas_tokens` holds a token for the path's
+/// account, that token alone for that account, as iceberg-java's `ADLSFileIO` authenticates. A
+/// configured endpoint that names another storage account is dropped, so the token is sent to
+/// the path's account only.
+fn azdls_effective_config<'a>(
+    config: &'a AzdlsConfig,
+    path: &AzureStoragePath,
+    account_sas_tokens: &AzdlsAccountSasTokens,
+) -> Cow<'a, AzdlsConfig> {
+    match path.account_sas_token(account_sas_tokens) {
+        Some(sas_token) => Cow::Owned(AzdlsConfig {
+            account_name: Some(path.account_name.clone()),
+            sas_token: Some(sas_token.to_string()),
+            account_key: None,
+            client_id: None,
+            client_secret: None,
+            tenant_id: None,
+            authority_host: None,
+            endpoint: config
+                .endpoint
+                .clone()
+                .filter(|endpoint| !names_other_storage_account(endpoint, &path.account_name)),
+            ..config.clone()
+        }),
+        None => Cow::Borrowed(config),
+    }
+}
+
+/// True when `endpoint`'s host is a storage account host (`<account>.<dfs|blob>.<suffix>`) of an
+/// account other than `account`. A host of another shape, such as a proxy, names no account.
+fn names_other_storage_account(endpoint: &str, account: &str) -> bool {
+    let Some(host) = Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+    else {
+        return false;
+    };
+    let mut labels = host.split('.');
+    match (labels.next(), labels.next(), labels.next()) {
+        (Some(endpoint_account), Some("dfs" | "blob"), Some(_)) => endpoint_account != account,
+        _ => false,
+    }
+}
+
 /// Builds an OpenDAL operator from the AzdlsConfig and path.
+///
+/// A SAS token in `account_sas_tokens` for the path's account replaces the configured
+/// credentials.
 ///
 /// The path is expected to include the scheme in a format like:
 /// `abfss://<myfs>@<myaccount>.dfs.core.windows.net/mydir/myfile.parquet`.
 pub(crate) fn azdls_create_operator<'a>(
     absolute_path: &'a str,
     config: &AzdlsConfig,
+    account_sas_tokens: &AzdlsAccountSasTokens,
 ) -> Result<(opendal::Operator, &'a str)> {
     let path = absolute_path.parse::<AzureStoragePath>()?;
-    match_path_with_config(&path, config)?;
+    let config = azdls_effective_config(config, &path, account_sas_tokens);
+    match_path_with_config(&path, &config)?;
 
-    let op = azdls_config_build(config, &path)?;
+    let op = azdls_config_build(&config, &path)?;
 
     // Paths to files in ADLS tend to be written in fully qualified form,
     // including their filesystem and account name.
@@ -161,7 +291,8 @@ impl FromStr for AzureStorageScheme {
 pub(crate) fn match_path_with_config(path: &AzureStoragePath, config: &AzdlsConfig) -> Result<()> {
     if let Some(ref configured_account_name) = config.account_name {
         ensure_data_valid!(
-            &path.account_name == configured_account_name,
+            path.account_name
+                .eq_ignore_ascii_case(configured_account_name),
             "Storage::Azdls: Account name mismatch: configured {}, path {}",
             configured_account_name,
             path.account_name
@@ -179,6 +310,7 @@ pub(crate) fn match_path_with_config(path: &AzureStoragePath, config: &AzdlsConf
 
         let ends_with_expected_suffix = configured_endpoint
             .trim_end_matches('/')
+            .to_ascii_lowercase()
             .ends_with(&path.endpoint_suffix);
         ensure_data_valid!(
             ends_with_expected_suffix,
@@ -237,6 +369,20 @@ impl AzureStoragePath {
         )
     }
 
+    /// The SAS token for this path's account: the one keyed by its host
+    /// (`<account>.<dfs|blob>.<endpoint-suffix>`), else the one keyed by the bare account name.
+    fn account_sas_token<'a>(&self, tokens: &'a AzdlsAccountSasTokens) -> Option<&'a str> {
+        if tokens.is_empty() {
+            return None;
+        }
+        let service = match self.scheme {
+            AzureStorageScheme::Abfs | AzureStorageScheme::Abfss => "dfs",
+            AzureStorageScheme::Wasb | AzureStorageScheme::Wasbs => "blob",
+        };
+        let host = format!("{}.{service}.{}", self.account_name, self.endpoint_suffix);
+        tokens.get(&host).or_else(|| tokens.get(&self.account_name))
+    }
+
     /// The part of `absolute_path` below the filesystem, without a leading `/`,
     /// like the relative paths of the other backends.
     pub(crate) fn relative_path<'a>(&self, absolute_path: &'a str) -> &'a str {
@@ -258,14 +404,17 @@ impl FromStr for AzureStoragePath {
             path
         );
 
+        // `abfs[s]` and `wasb[s]` are not special URL schemes, so `Url` keeps the host's case;
+        // host names are case-insensitive.
         let (account_name, storage_service, endpoint_suffix) = parse_azure_storage_endpoint(&url)?;
-        let scheme = validate_storage_and_scheme(storage_service, url.scheme())?;
+        let scheme =
+            validate_storage_and_scheme(&storage_service.to_ascii_lowercase(), url.scheme())?;
 
         Ok(AzureStoragePath {
             scheme,
             filesystem: filesystem.to_string(),
-            account_name: account_name.to_string(),
-            endpoint_suffix: endpoint_suffix.to_string(),
+            account_name: account_name.to_ascii_lowercase(),
+            endpoint_suffix: endpoint_suffix.to_ascii_lowercase(),
             path: url.path().to_string(),
         })
     }
@@ -327,7 +476,11 @@ mod tests {
 
     use opendal::services::AzdlsConfig;
 
-    use super::{AzureStoragePath, AzureStorageScheme, azdls_config_parse, azdls_create_operator};
+    use super::{
+        Arc, AzdlsAccountSasTokens, AzureStoragePath, AzureStorageScheme,
+        azdls_account_sas_tokens_parse, azdls_config_parse, azdls_create_operator,
+        azdls_effective_config, match_path_with_config,
+    };
 
     #[test]
     fn test_azdls_config_parse() {
@@ -482,7 +635,8 @@ mod tests {
         ];
 
         for (name, input, expected) in test_cases {
-            let result = azdls_create_operator(input.0, &input.1);
+            let result =
+                azdls_create_operator(input.0, &input.1, &AzdlsAccountSasTokens::default());
             match expected {
                 Some((expected_filesystem, expected_path)) => {
                     assert!(result.is_ok(), "Test case {name} failed: {result:?}");
@@ -496,6 +650,227 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn sas_tokens(entries: &[(&str, &str)]) -> AzdlsAccountSasTokens {
+        AzdlsAccountSasTokens(Arc::new(
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn test_azdls_account_sas_tokens_parse() {
+        let properties = HashMap::from([
+            (
+                "adls.sas-token.MyAccount.dfs.core.windows.net".to_string(),
+                "host-token".to_string(),
+            ),
+            (
+                "adls.sas-token.other".to_string(),
+                " ?sv=1&sig=x ".to_string(),
+            ),
+            ("adls.sas-token.empty".to_string(), String::new()),
+            ("adls.sas-token.question".to_string(), "?".to_string()),
+            ("adls.sas-token.spaced".to_string(), " ? ".to_string()),
+            ("adls.sas-token.".to_string(), "no-account".to_string()),
+            (super::ADLS_SAS_TOKEN.to_string(), "generic".to_string()),
+            (super::ADLS_ACCOUNT_KEY.to_string(), "key".to_string()),
+        ]);
+
+        assert_eq!(
+            azdls_account_sas_tokens_parse(&properties),
+            sas_tokens(&[
+                ("myaccount.dfs.core.windows.net", "host-token"),
+                ("other", "sv=1&sig=x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_azdls_config_parse_strips_sas_token_question_mark() {
+        let config = azdls_config_parse(HashMap::from([(
+            super::ADLS_SAS_TOKEN.to_string(),
+            "?sv=1&sig=x".to_string(),
+        )]))
+        .unwrap();
+        assert_eq!(config.sas_token.as_deref(), Some("sv=1&sig=x"));
+
+        let config = azdls_config_parse(HashMap::from([(
+            super::ADLS_SAS_TOKEN.to_string(),
+            "?".to_string(),
+        )]))
+        .unwrap();
+        assert_eq!(config.sas_token, None);
+    }
+
+    #[test]
+    fn test_azdls_account_sas_tokens_debug_omits_tokens() {
+        let tokens = sas_tokens(&[("b", "secret-b"), ("a", "secret-a")]);
+        assert_eq!(format!("{tokens:?}"), r#"{"a", "b"}"#);
+    }
+
+    #[test]
+    fn test_azure_storage_path_account_sas_token() {
+        let tokens = sas_tokens(&[
+            ("myaccount.dfs.core.windows.net", "dfs-host"),
+            ("myaccount", "name"),
+            ("blobonly", "blob-name"),
+        ]);
+        let test_cases = vec![
+            (
+                "host match wins over account name",
+                "abfss://fs@MyAccount.dfs.core.windows.net/a.parquet",
+                Some("dfs-host"),
+            ),
+            (
+                "account name when the host has no token",
+                "wasbs://fs@myaccount.blob.core.windows.net/a.parquet",
+                Some("name"),
+            ),
+            (
+                "account name for another cloud's suffix",
+                "abfss://fs@blobonly.dfs.core.chinacloudapi.cn/a.parquet",
+                Some("blob-name"),
+            ),
+            (
+                "no token for the account",
+                "abfss://fs@unknown.dfs.core.windows.net/a.parquet",
+                None,
+            ),
+        ];
+
+        for (name, path, expected) in test_cases {
+            let path = path.parse::<AzureStoragePath>().unwrap();
+            assert_eq!(path.account_sas_token(&tokens), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_azdls_account_sas_tokens_case_collision_is_deterministic() {
+        let properties = HashMap::from([
+            ("adls.sas-token.MyAcct".to_string(), "upper".to_string()),
+            ("adls.sas-token.myacct".to_string(), "lower".to_string()),
+        ]);
+        assert_eq!(
+            azdls_account_sas_tokens_parse(&properties),
+            sas_tokens(&[("myacct", "lower")])
+        );
+    }
+
+    #[test]
+    fn test_azure_storage_path_host_is_case_insensitive() {
+        let path = "abfss://fs@MyAcct.DFS.Core.Windows.Net/dir/f.parquet"
+            .parse::<AzureStoragePath>()
+            .unwrap();
+        assert_eq!(
+            path,
+            AzureStoragePath {
+                scheme: AzureStorageScheme::Abfss,
+                filesystem: "fs".to_string(),
+                account_name: "myacct".to_string(),
+                endpoint_suffix: "core.windows.net".to_string(),
+                path: "/dir/f.parquet".to_string(),
+            }
+        );
+
+        let config = AzdlsConfig {
+            account_name: Some("MyAcct".to_string()),
+            endpoint: Some("https://MyAcct.dfs.Core.Windows.Net".to_string()),
+            ..Default::default()
+        };
+        assert!(match_path_with_config(&path, &config).is_ok());
+    }
+
+    #[test]
+    fn test_azdls_create_operator_account_sas_token_for_another_account() {
+        let config = AzdlsConfig {
+            account_name: Some("accta".to_string()),
+            account_key: Some("key".to_string()),
+            ..Default::default()
+        };
+        let path = "abfss://fs@acctb.dfs.core.windows.net/f.parquet";
+
+        assert!(azdls_create_operator(path, &config, &AzdlsAccountSasTokens::default()).is_err());
+        let tokens = sas_tokens(&[("acctb.dfs.core.windows.net", "sv=1&sig=x")]);
+        assert!(azdls_create_operator(path, &config, &tokens).is_ok());
+    }
+
+    #[test]
+    fn test_azdls_account_sas_tokens_deserialize_normalizes() {
+        let tokens: AzdlsAccountSasTokens =
+            serde_json::from_str(r#"{"MyAcct": " ?sv=1&sig=x ", "blank": "?", "": "no-account"}"#)
+                .unwrap();
+        assert_eq!(tokens, sas_tokens(&[("myacct", "sv=1&sig=x")]));
+    }
+
+    #[test]
+    fn test_azdls_effective_config_drops_another_accounts_endpoint() {
+        let tokens = sas_tokens(&[("acctb", "sv=1&sig=x")]);
+        let path = "abfss://fs@acctb.dfs.core.windows.net/f.parquet"
+            .parse::<AzureStoragePath>()
+            .unwrap();
+        let effective_endpoint = |endpoint: &str| {
+            let config = AzdlsConfig {
+                endpoint: Some(endpoint.to_string()),
+                ..Default::default()
+            };
+            azdls_effective_config(&config, &path, &tokens)
+                .endpoint
+                .clone()
+        };
+
+        assert_eq!(
+            effective_endpoint("https://accta.dfs.core.windows.net"),
+            None
+        );
+        assert_eq!(
+            effective_endpoint("https://AcctB.dfs.core.windows.net"),
+            Some("https://AcctB.dfs.core.windows.net".to_string())
+        );
+        assert_eq!(
+            effective_endpoint("https://proxy.example.com:8443"),
+            Some("https://proxy.example.com:8443".to_string())
+        );
+    }
+
+    #[test]
+    fn test_azdls_effective_config_uses_account_sas_token_alone() {
+        let config = AzdlsConfig {
+            account_name: Some("myaccount".to_string()),
+            account_key: Some("key".to_string()),
+            sas_token: Some("generic".to_string()),
+            client_id: Some("id".to_string()),
+            client_secret: Some("secret".to_string()),
+            tenant_id: Some("tenant".to_string()),
+            authority_host: Some("https://login.example".to_string()),
+            endpoint: Some("https://myaccount.dfs.core.windows.net".to_string()),
+            ..Default::default()
+        };
+        let tokens = sas_tokens(&[("myaccount", "sv=1&sig=x")]);
+
+        let matching = "abfss://myfs@myaccount.dfs.core.windows.net/f.parquet"
+            .parse::<AzureStoragePath>()
+            .unwrap();
+        assert_eq!(
+            azdls_effective_config(&config, &matching, &tokens).into_owned(),
+            AzdlsConfig {
+                account_name: Some("myaccount".to_string()),
+                sas_token: Some("sv=1&sig=x".to_string()),
+                endpoint: Some("https://myaccount.dfs.core.windows.net".to_string()),
+                ..Default::default()
+            }
+        );
+
+        let other = "abfss://myfs@other.dfs.core.windows.net/f.parquet"
+            .parse::<AzureStoragePath>()
+            .unwrap();
+        assert_eq!(
+            azdls_effective_config(&config, &other, &tokens).into_owned(),
+            config
+        );
     }
 
     #[test]
