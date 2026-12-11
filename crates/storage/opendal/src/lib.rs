@@ -609,9 +609,18 @@ impl OpenDalStorage {
                 }
             }
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorage::Azdls { config, .. } => {
+            OpenDalStorage::Azdls {
+                config,
+                account_sas_tokens,
+                ..
+            } => {
                 let azure_path = path.parse::<AzureStoragePath>()?;
-                match_path_with_config(&azure_path, config)?;
+                // Check against the config `create_operator` would use, so a path whose account
+                // has its own SAS token relativizes like the first path of its batch did.
+                match_path_with_config(
+                    &azure_path,
+                    &azdls_effective_config(config, &azure_path, account_sas_tokens),
+                )?;
                 Ok(azure_path.relative_path(path))
             }
             #[cfg(feature = "opendal-hf")]
@@ -1186,6 +1195,31 @@ mod tests {
                 .relativize_path("abfss://myfs@myaccount.dfs.core.windows.net/path/to/file.parquet")
                 .unwrap(),
             "path/to/file.parquet"
+        );
+    }
+
+    #[cfg(feature = "opendal-azdls")]
+    #[test]
+    fn test_relativize_path_azdls_with_another_accounts_sas_token() {
+        let storage = OpenDalStorage::Azdls {
+            config: Arc::new(AzdlsConfig {
+                account_name: Some("accta".to_string()),
+                ..Default::default()
+            }),
+            account_sas_tokens: HashMap::from([("acctb".to_string(), "sv=1&sig=x".to_string())])
+                .into(),
+            client_config: OpenDalClientConfig::default(),
+        };
+        assert_eq!(
+            storage
+                .relativize_path("abfss://fs@acctb.dfs.core.windows.net/dir/f.parquet")
+                .unwrap(),
+            "dir/f.parquet"
+        );
+        assert!(
+            storage
+                .relativize_path("abfss://fs@acctc.dfs.core.windows.net/dir/f.parquet")
+                .is_err()
         );
     }
 }

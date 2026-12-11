@@ -169,7 +169,7 @@ pub(crate) fn azdls_account_sas_tokens_parse(
 /// account, that token alone for that account, as iceberg-java's `ADLSFileIO` authenticates. A
 /// configured endpoint that names another storage account is dropped, so the token is sent to
 /// the path's account only.
-fn azdls_effective_config<'a>(
+pub(crate) fn azdls_effective_config<'a>(
     config: &'a AzdlsConfig,
     path: &AzureStoragePath,
     account_sas_tokens: &AzdlsAccountSasTokens,
