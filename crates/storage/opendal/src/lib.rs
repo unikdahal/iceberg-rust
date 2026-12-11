@@ -47,6 +47,7 @@ cfg_if! {
     if #[cfg(feature = "opendal-azdls")] {
         mod azdls;
         use azdls::*;
+        pub use azdls::AzdlsAccountSasTokens;
         use opendal::services::AzdlsConfig;
     }
 }
@@ -188,6 +189,7 @@ impl StorageFactory for OpenDalStorageFactory {
             #[cfg(feature = "opendal-azdls")]
             OpenDalStorageFactory::Azdls => Ok(Arc::new(OpenDalStorage::Azdls {
                 config: azdls_config_parse(config.props().clone())?.into(),
+                account_sas_tokens: azdls_account_sas_tokens_parse(config.props()),
             })),
             #[cfg(feature = "opendal-hf")]
             OpenDalStorageFactory::Hf => Ok(Arc::new(OpenDalStorage::Hf {
@@ -259,6 +261,9 @@ pub enum OpenDalStorage {
     Azdls {
         /// Azure DLS configuration.
         config: Arc<AzdlsConfig>,
+        /// SAS tokens from `adls.sas-token.<account>` properties.
+        #[serde(default)]
+        account_sas_tokens: AzdlsAccountSasTokens,
     },
     /// HuggingFace Hub storage variant.
     ///
@@ -362,7 +367,11 @@ impl OpenDalStorage {
                 }
             }
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorage::Azdls { config } => azdls_create_operator(path, config)?,
+            OpenDalStorage::Azdls {
+                config,
+                account_sas_tokens,
+                ..
+            } => azdls_create_operator(path, config, account_sas_tokens)?,
             #[cfg(feature = "opendal-hf")]
             OpenDalStorage::Hf { config } => hf_config_build(config, path)?,
             #[cfg(all(
@@ -480,9 +489,15 @@ impl OpenDalStorage {
                 }
             }
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorage::Azdls { config } => {
+            OpenDalStorage::Azdls {
+                config,
+                account_sas_tokens,
+            } => {
                 let azure_path = path.parse::<AzureStoragePath>()?;
-                match_path_with_config(&azure_path, config)?;
+                match_path_with_config(
+                    &azure_path,
+                    &azdls_effective_config(config, &azure_path, account_sas_tokens),
+                )?;
                 let relative_path_len = azure_path.path.len();
                 Ok(&path[path.len() - relative_path_len..])
             }
@@ -713,6 +728,30 @@ mod tests {
 
     #[cfg(feature = "opendal-fs")]
     #[test]
+    #[cfg(feature = "opendal-azdls")]
+    fn test_relativize_path_azdls_with_another_accounts_sas_token() {
+        let storage = OpenDalStorage::Azdls {
+            config: Arc::new(AzdlsConfig {
+                account_name: Some("accta".to_string()),
+                ..Default::default()
+            }),
+            account_sas_tokens: HashMap::from([("acctb".to_string(), "sv=1&sig=x".to_string())])
+                .into(),
+        };
+        assert_eq!(
+            storage
+                .relativize_path("abfss://fs@acctb.dfs.core.windows.net/dir/f.parquet")
+                .unwrap(),
+            "/dir/f.parquet"
+        );
+        assert!(
+            storage
+                .relativize_path("abfss://fs@acctc.dfs.core.windows.net/dir/f.parquet")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_relativize_path_fs() {
         let storage = OpenDalStorage::LocalFs;
 
@@ -816,6 +855,7 @@ mod tests {
                 endpoint: Some("https://myaccount.dfs.core.windows.net".to_string()),
                 ..Default::default()
             }),
+            account_sas_tokens: AzdlsAccountSasTokens::default(),
         };
 
         assert_eq!(
